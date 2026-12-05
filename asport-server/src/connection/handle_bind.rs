@@ -21,12 +21,7 @@ static EPHEMERAL_PORTS: LazyLock<BTreeSet<u16>> =
     LazyLock::new(|| ephemeral_port_range().collect());
 
 impl Connection {
-    async fn bind_tcp(
-        &self,
-        bind_ip: IpAddr,
-        port: u16,
-        only_v6: Option<bool>,
-    ) -> IoResult<TcpListener> {
+    fn bind_tcp(bind_ip: IpAddr, port: u16, only_v6: Option<bool>) -> IoResult<TcpListener> {
         let domain = match bind_ip {
             IpAddr::V4(_) => Domain::IPV4,
             IpAddr::V6(_) => Domain::IPV6,
@@ -37,6 +32,10 @@ impl Connection {
         if let Some(only_v6) = only_v6 {
             socket.set_only_v6(only_v6)?;
         }
+
+        // Let a reconnect reclaim the port while old TCP connections are in TIME_WAIT.
+        #[cfg(unix)]
+        socket.set_reuse_address(true)?;
 
         socket.set_nonblocking(true)?;
 
@@ -99,7 +98,7 @@ impl Connection {
         for port in ports {
             let tcp_listener = async {
                 if network.tcp_enabled() {
-                    return Some(self.bind_tcp(bind_ip, port, only_v6).await);
+                    return Some(Self::bind_tcp(bind_ip, port, only_v6));
                 }
 
                 None
@@ -155,5 +154,43 @@ impl Connection {
         }
 
         Err(Error::BindFailed)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        time::{timeout, Duration},
+    };
+
+    #[tokio::test]
+    async fn tcp_port_can_be_rebound_after_client_reconnect() {
+        timeout(Duration::from_secs(5), async {
+            let ip = Ipv4Addr::LOCALHOST.into();
+            let listener = Connection::bind_tcp(ip, 0, None).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+
+            // Close from the server side so the old connection leaves this port in TIME_WAIT.
+            server.shutdown().await.unwrap();
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            client.shutdown().await.unwrap();
+            assert_eq!(server.read(&mut [0]).await.unwrap(), 0);
+            drop(server);
+            drop(client);
+            drop(listener);
+
+            let listener =
+                Connection::bind_tcp(ip, addr.port(), None).expect("rebind the tunnel port");
+            let _client = TcpStream::connect(addr).await.unwrap();
+            listener.accept().await.unwrap();
+        })
+        .await
+        .expect("complete the TCP reconnect");
     }
 }
